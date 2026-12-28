@@ -1,53 +1,45 @@
-name: Extract ZIP
+name: Build
 
 on:
   push:
-    paths:
-      - '*.zip'
+    branches: [main]
   workflow_dispatch:
 
-permissions:
-  contents: write
-
 jobs:
-  extract:
+  build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
+      - name: Ambil tinyalsa
+        run: git clone --depth 1 --branch v2.0.0 https://github.com /tmp/tinyalsa
+
+      - name: Rakit mixer (arm64)
+        run: |
+          NDK_DIR="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
+          CC=$(ls "$NDK_DIR"/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android*-clang | sort -V | tail -n1)
+          T=/tmp/tinyalsa
+          mkdir -p out
+          "$CC" -w -O2 -I$T/include $T/src/pcm.c $T/src/mixer.c src/mixer.c -o out/mixer -ldl -lpthread -lm
+          "$CC" -w -O2 -I$T/include $T/src/pcm.c $T/src/mixer.c $T/utils/tinymix.c -o out/tinymix -ldl
+
+      - name: Rakit APK
+        run: |
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n1)
+          JAR=$(ls -d "$ANDROID_HOME"/platforms/android-* | sort -V | tail -n1)/android.jar
+          mkdir -p obj
+          javac -source 8 -target 8 -bootclasspath "$JAR" -d obj app/*.java
+          "$BT/d8" --lib "$JAR" --min-api 26 --output . $(find obj -name '*.class')
+          "$BT/aapt" package -f -M app/AndroidManifest.xml -S app/res -I "$JAR" -F tmp.apk
+          "$BT/aapt" add tmp.apk classes.dex
+          "$BT/zipalign" -f 4 tmp.apk aligned.apk
+          keytool -genkeypair -keystore kunci.jks -storepass karaoke -keypass karaoke -alias k \
+            -keyalg RSA -keysize 2048 -validity 10000 -dname CN=karaoke
+          "$BT/apksigner" sign --ks kunci.jks --ks-pass pass:karaoke --out out/KaraokeMixer.apk aligned.apk
+          rm -f out/*.idsig
+          cp scripts/*.sh out/
+
+      - uses: actions/upload-artifact@v4
         with:
-          ref: main
-          fetch-depth: 0
-
-      - name: Ekstrak zip terbaru
-        run: |
-          set -e
-          ZIP=$(git log --diff-filter=AM --name-only --pretty=format: -- ':(glob)*.zip' | grep -m1 '\.zip$' || true)
-          if [ -z "$ZIP" ] || [ ! -f "$ZIP" ]; then
-            echo "Tidak ada file zip di root repo"
-            exit 1
-          fi
-          echo "Mengekstrak: $ZIP"
-          TMP=$(mktemp -d)
-          unzip -q -o "$ZIP" -d "$TMP"
-          rm -rf "$TMP/__MACOSX"
-          SRC="$TMP"
-          if [ "$(find "$TMP" -mindepth 1 -maxdepth 1 | wc -l)" -eq 1 ]; then
-            ONLY=$(find "$TMP" -mindepth 1 -maxdepth 1 -type d)
-            if [ -n "$ONLY" ] && [ "$(basename "$ONLY")" != ".github" ]; then
-              SRC="$ONLY"
-            fi
-          fi
-          rsync -a --exclude='.git/' --exclude='.github/workflows/***' "$SRC"/ ./
-
-      - name: Commit dan push
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -A
-          git reset -q HEAD -- .github/workflows/
-          if git diff --cached --quiet; then
-            echo "Tidak ada perubahan"
-          else
-            git commit -q -m "Ekstrak zip"
-            git push origin HEAD:main
-          fi
+          name: karaoke-mixer
+          path: out/
